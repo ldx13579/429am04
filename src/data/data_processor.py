@@ -355,3 +355,436 @@ class DataProcessor:
         transition_probs = transition_probs / row_sums
         
         return transition_counts, transition_probs
+
+
+class MicrostructureFeatures:
+    """
+    市场微观结构特征计算类
+    
+    计算以下特征：
+    1. 买卖价差 (Bid-Ask Spread)
+    2. 有效价差 (Effective Spread)
+    3. 订单流不平衡 (Order Flow Imbalance)
+    4. 成交量加权平均价格 (VWAP)
+    5. 价格冲击 (Price Impact)
+    6. 流动性指标
+    """
+    
+    def __init__(self):
+        pass
+    
+    def calculate_bid_ask_spread(
+        self,
+        bid: np.ndarray,
+        ask: np.ndarray,
+        mid_price: np.ndarray = None
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        计算买卖价差
+        
+        参数:
+            bid: 买价序列
+            ask: 卖价序列
+            mid_price: 中间价（可选，自动计算如果未提供）
+            
+        返回:
+            (绝对价差, 相对价差)
+        """
+        if mid_price is None:
+            mid_price = (bid + ask) / 2
+        
+        # 绝对价差
+        absolute_spread = ask - bid
+        
+        # 相对价差（相对于中间价）
+        relative_spread = absolute_spread / mid_price
+        relative_spread[mid_price == 0] = 0  # 避免除以零
+        
+        return absolute_spread, relative_spread
+    
+    def calculate_effective_spread(
+        self,
+        trade_price: np.ndarray,
+        mid_price: np.ndarray,
+        trade_direction: np.ndarray = None
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        计算有效价差
+        
+        有效价差 = 2 * |交易价格 - 中间价|
+        相对有效价差 = 有效价差 / 中间价
+        
+        参数:
+            trade_price: 交易价格
+            mid_price: 中间价
+            trade_direction: 交易方向（1: 买方发起, -1: 卖方发起, 0: 未知）
+            
+        返回:
+            (有效价差, 相对有效价差)
+        """
+        # 计算有效价差
+        effective_spread = 2 * np.abs(trade_price - mid_price)
+        
+        # 相对有效价差
+        relative_spread = effective_spread / mid_price
+        relative_spread[mid_price == 0] = 0
+        
+        # 如果有交易方向，可以计算有符号的有效价差
+        signed_spread = None
+        if trade_direction is not None:
+            signed_spread = 2 * trade_direction * (trade_price - mid_price)
+        
+        return effective_spread, relative_spread
+    
+    def calculate_order_flow_imbalance(
+        self,
+        buy_volume: np.ndarray,
+        sell_volume: np.ndarray,
+        window: int = 20
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        计算订单流不平衡
+        
+        OFI = (买入成交量 - 卖出成交量) / (买入成交量 + 卖出成交量)
+        
+        参数:
+            buy_volume: 买入成交量
+            sell_volume: 卖出成交量
+            window: 滚动窗口大小
+            
+        返回:
+            (订单流不平衡, 累计订单流不平衡)
+        """
+        n = len(buy_volume)
+        
+        # 计算订单流不平衡
+        total_volume = buy_volume + sell_volume
+        ofi = np.zeros(n)
+        
+        # 避免除以零
+        mask = total_volume > 0
+        ofi[mask] = (buy_volume[mask] - sell_volume[mask]) / total_volume[mask]
+        ofi[~mask] = 0
+        
+        # 滚动窗口的累计订单流不平衡
+        cumulative_ofi = np.zeros(n)
+        for i in range(n):
+            start_idx = max(0, i - window + 1)
+            cumulative_ofi[i] = np.sum(ofi[start_idx:i+1])
+        
+        return ofi, cumulative_ofi
+    
+    def calculate_vwap(
+        self,
+        prices: np.ndarray,
+        volumes: np.ndarray,
+        window: int = None
+    ) -> np.ndarray:
+        """
+        计算成交量加权平均价格 (VWAP)
+        
+        VWAP = Σ(价格 * 成交量) / Σ(成交量)
+        
+        参数:
+            prices: 价格序列
+            volumes: 成交量序列
+            window: 滚动窗口大小（None表示计算累积VWAP）
+            
+        返回:
+            VWAP序列
+        """
+        n = len(prices)
+        
+        if window is None:
+            # 累积VWAP
+            cumulative_pv = np.cumsum(prices * volumes)
+            cumulative_v = np.cumsum(volumes)
+            
+            vwap = np.zeros(n)
+            mask = cumulative_v > 0
+            vwap[mask] = cumulative_pv[mask] / cumulative_v[mask]
+            vwap[~mask] = prices[~mask]  # 没有成交量时使用价格本身
+        else:
+            # 滚动VWAP
+            vwap = np.zeros(n)
+            for i in range(n):
+                start_idx = max(0, i - window + 1)
+                window_pv = np.sum(prices[start_idx:i+1] * volumes[start_idx:i+1])
+                window_v = np.sum(volumes[start_idx:i+1])
+                
+                if window_v > 0:
+                    vwap[i] = window_pv / window_v
+                else:
+                    vwap[i] = prices[i]
+        
+        return vwap
+    
+    def calculate_price_impact(
+        self,
+        returns: np.ndarray,
+        order_flow: np.ndarray,
+        window: int = 20
+    ) -> Tuple[np.ndarray, float]:
+        """
+        计算价格冲击
+        
+        价格冲击衡量订单流对价格的影响程度。
+        使用回归：收益率 = λ * 订单流 + ε
+        
+        参数:
+            returns: 收益率序列
+            order_flow: 订单流序列（如OFI）
+            window: 滚动窗口大小
+            
+        返回:
+            (滚动λ系数, 平均λ系数)
+        """
+        n = len(returns)
+        
+        lambda_coeffs = np.zeros(n)
+        
+        for i in range(window - 1, n):
+            # 提取窗口数据
+            y = returns[i-window+1:i+1]
+            x = order_flow[i-window+1:i+1]
+            
+            # 线性回归：y = λ * x
+            # λ = cov(x, y) / var(x)
+            cov_xy = np.cov(x, y)[0, 1]
+            var_x = np.var(x)
+            
+            if var_x > 0:
+                lambda_coeffs[i] = cov_xy / var_x
+            else:
+                lambda_coeffs[i] = 0
+        
+        # 填充前window-1个值
+        lambda_coeffs[:window-1] = lambda_coeffs[window-1]
+        
+        # 平均λ系数
+        avg_lambda = np.mean(lambda_coeffs[window-1:]) if n > window else 0
+        
+        return lambda_coeffs, avg_lambda
+    
+    def calculate_liquidity_measures(
+        self,
+        bid: np.ndarray,
+        ask: np.ndarray,
+        trade_price: np.ndarray,
+        mid_price: np.ndarray,
+        volume: np.ndarray,
+        returns: np.ndarray
+    ) -> Dict[str, np.ndarray]:
+        """
+        计算综合流动性指标
+        
+        参数:
+            bid: 买价
+            ask: 卖价
+            trade_price: 交易价格
+            mid_price: 中间价
+            volume: 成交量
+            returns: 收益率
+            
+        返回:
+            包含各种流动性指标的字典
+        """
+        liquidity_measures = {}
+        
+        # 1. 买卖价差
+        abs_spread, rel_spread = self.calculate_bid_ask_spread(bid, ask, mid_price)
+        liquidity_measures['absolute_spread'] = abs_spread
+        liquidity_measures['relative_spread'] = rel_spread
+        
+        # 2. 有效价差
+        eff_spread, rel_eff_spread = self.calculate_effective_spread(trade_price, mid_price)
+        liquidity_measures['effective_spread'] = eff_spread
+        liquidity_measures['relative_effective_spread'] = rel_eff_spread
+        
+        # 3. 市场深度（简化：用成交量代理）
+        liquidity_measures['market_depth'] = volume
+        
+        # 4. 价格波动率（反向指标：波动率越高流动性越低）
+        rolling_vol = pd.Series(returns).rolling(window=20, min_periods=1).std().values
+        liquidity_measures['price_volatility'] = rolling_vol
+        
+        # 5. 综合流动性得分（标准化后的综合指标）
+        # 价差越低、深度越高、波动率越低，流动性越好
+        from sklearn.preprocessing import StandardScaler
+        
+        # 标准化
+        scaler = StandardScaler()
+        
+        # 相对价差（负向指标）
+        norm_spread = -scaler.fit_transform(rel_spread.reshape(-1, 1)).flatten()
+        
+        # 市场深度（正向指标）
+        norm_depth = scaler.fit_transform(volume.reshape(-1, 1)).flatten()
+        
+        # 波动率（负向指标）
+        norm_vol = -scaler.fit_transform(rolling_vol.reshape(-1, 1)).flatten()
+        
+        # 综合得分
+        liquidity_score = (norm_spread + norm_depth + norm_vol) / 3
+        liquidity_measures['liquidity_score'] = liquidity_score
+        
+        return liquidity_measures
+    
+    def extract_microstructure_features(
+        self,
+        data: pd.DataFrame,
+        bid_col: str = 'Bid',
+        ask_col: str = 'Ask',
+        price_col: str = 'Close',
+        volume_col: str = 'Volume',
+        open_col: str = 'Open',
+        high_col: str = 'High',
+        low_col: str = 'Low'
+    ) -> pd.DataFrame:
+        """
+        从DataFrame提取市场微观结构特征
+        
+        参数:
+            data: 包含OHLCV数据的DataFrame
+            bid_col: 买价列名（可选，用High/Low模拟如果不存在）
+            ask_col: 卖价列名（可选）
+            price_col: 价格列名
+            volume_col: 成交量列名
+            open_col: 开盘价列名
+            high_col: 最高价列名
+            low_col: 最低价列名
+            
+        返回:
+            包含微观结构特征的DataFrame
+        """
+        features = pd.DataFrame(index=data.index)
+        
+        # 基础价格和成交量
+        prices = data[price_col].values
+        volumes = data[volume_col].values
+        
+        # 如果没有买卖价，用High/Low模拟
+        if bid_col in data.columns and ask_col in data.columns:
+            bid = data[bid_col].values
+            ask = data[ask_col].values
+        else:
+            # 用High模拟卖价，Low模拟买价
+            bid = data[low_col].values
+            ask = data[high_col].values
+        
+        mid_price = (bid + ask) / 2
+        
+        # 收益率
+        returns = np.diff(np.log(prices), prepend=0)
+        
+        # 1. 买卖价差
+        abs_spread, rel_spread = self.calculate_bid_ask_spread(bid, ask, mid_price)
+        features['absolute_spread'] = abs_spread
+        features['relative_spread'] = rel_spread
+        
+        # 2. 有效价差（用收盘价模拟交易价格）
+        eff_spread, rel_eff_spread = self.calculate_effective_spread(prices, mid_price)
+        features['effective_spread'] = eff_spread
+        features['relative_effective_spread'] = rel_eff_spread
+        
+        # 3. 模拟订单流不平衡（用价格变化方向模拟买卖方向）
+        price_changes = np.diff(prices, prepend=prices[0])
+        buy_volume = np.where(price_changes > 0, volumes, 0)
+        sell_volume = np.where(price_changes < 0, volumes, 0)
+        
+        ofi, cum_ofi = self.calculate_order_flow_imbalance(buy_volume, sell_volume, window=20)
+        features['order_flow_imbalance'] = ofi
+        features['cumulative_ofi'] = cum_ofi
+        
+        # 4. VWAP
+        vwap = self.calculate_vwap(prices, volumes, window=20)
+        features['vwap'] = vwap
+        features['vwap_deviation'] = (prices - vwap) / vwap  # 价格与VWAP的偏离
+        
+        # 5. 价格冲击
+        lambda_coeffs, avg_lambda = self.calculate_price_impact(returns, ofi, window=20)
+        features['price_impact_lambda'] = lambda_coeffs
+        
+        # 6. 其他流动性指标
+        # 价格范围（High-Low）
+        price_range = data[high_col] - data[low_col]
+        features['price_range'] = price_range.values
+        features['relative_range'] = (price_range / mid_price).values
+        
+        # 7. 波动率指标
+        rolling_vol = pd.Series(returns).rolling(window=20, min_periods=1).std().values
+        features['realized_volatility'] = rolling_vol
+        
+        # 8. 成交量特征
+        features['volume_velocity'] = volumes  # 成交量
+        features['volume_change'] = np.diff(volumes, prepend=volumes[0])
+        
+        return features
+    
+    def detect_liquidity_dryup(
+        self,
+        features: pd.DataFrame,
+        spread_threshold: float = 0.95,
+        volume_threshold: float = 0.05,
+        window: int = 50
+    ) -> pd.Series:
+        """
+        检测流动性枯竭
+        
+        流动性枯竭的特征：
+        1. 买卖价差急剧扩大（超过历史分位数）
+        2. 成交量急剧萎缩
+        3. 价格冲击系数增大
+        4. 波动率上升
+        
+        参数:
+            features: 微观结构特征DataFrame
+            spread_threshold: 价差分位数阈值
+            volume_threshold: 成交量分位数阈值
+            window: 历史窗口大小
+            
+        返回:
+            流动性枯竭指示序列（1表示枯竭，0表示正常）
+        """
+        n = len(features)
+        liquidity_dryup = np.zeros(n, dtype=int)
+        
+        # 计算滚动分位数
+        for i in range(window, n):
+            window_data = features.iloc[i-window:i]
+            
+            # 条件1：价差超过历史高分位数
+            if 'relative_spread' in features.columns:
+                spread_q = np.quantile(window_data['relative_spread'], spread_threshold)
+                high_spread = features['relative_spread'].iloc[i] > spread_q
+            else:
+                high_spread = False
+            
+            # 条件2：成交量低于历史低分位数
+            if 'volume_velocity' in features.columns:
+                volume_q = np.quantile(window_data['volume_velocity'], volume_threshold)
+                low_volume = features['volume_velocity'].iloc[i] < volume_q
+            else:
+                low_volume = False
+            
+            # 条件3：价格冲击增大
+            if 'price_impact_lambda' in features.columns:
+                lambda_q = np.quantile(window_data['price_impact_lambda'], 0.9)
+                high_impact = features['price_impact_lambda'].iloc[i] > lambda_q
+            else:
+                high_impact = False
+            
+            # 条件4：波动率上升
+            if 'realized_volatility' in features.columns:
+                vol_q = np.quantile(window_data['realized_volatility'], 0.9)
+                high_vol = features['realized_volatility'].iloc[i] > vol_q
+            else:
+                high_vol = False
+            
+            # 综合判断：多个条件同时满足时判断为流动性枯竭
+            conditions_met = sum([high_spread, low_volume, high_impact, high_vol])
+            if conditions_met >= 3:
+                liquidity_dryup[i] = 1
+        
+        return pd.Series(liquidity_dryup, index=features.index, name='liquidity_dryup')
+
