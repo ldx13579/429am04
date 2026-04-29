@@ -286,8 +286,17 @@ class SemiMarkovModel:
                 
                 # 加上自循环（持续时间内）
                 # 简化处理：使用持续时间的平均转移
-                stay_prob = self._duration_pmf(j, 2) / self._duration_pmf(j, 1) if self._duration_pmf(j, 1) > 0 else 0.9
-                sum_prob += alpha[t-1, j] * min(0.99, stay_prob)
+                # 添加极小平滑项，限制分母不为零
+                eps = 1e-10
+                denominator = self._duration_pmf(j, 1)
+                if denominator > eps:
+                    stay_prob = self._duration_pmf(j, 2) / (denominator + eps)
+                else:
+                    stay_prob = 0.9
+                
+                # 添加极小平滑项，确保概率在合理范围内
+                stay_prob = min(0.99, max(0.01, stay_prob))
+                sum_prob += alpha[t-1, j] * stay_prob
                 
                 alpha[t, j] = sum_prob * obs_likelihood[t, j]
         
@@ -326,8 +335,17 @@ class SemiMarkovModel:
                 for i in range(self.n_states):
                     if i == j:
                         # 持续在同一状态
-                        stay_prob = self._duration_pmf(j, 2) / self._duration_pmf(j, 1) if self._duration_pmf(j, 1) > 0 else 0.9
-                        trans_prob_log = np.log(min(0.99, stay_prob) + 1e-300)
+                        # 添加极小平滑项，限制分母不为零
+                        eps = 1e-10
+                        denominator = self._duration_pmf(j, 1)
+                        if denominator > eps:
+                            stay_prob = self._duration_pmf(j, 2) / (denominator + eps)
+                        else:
+                            stay_prob = 0.9
+                        
+                        # 限制在合理范围内
+                        stay_prob = min(0.99, max(0.01, stay_prob))
+                        trans_prob_log = np.log(stay_prob + 1e-300)
                     else:
                         # 从i转移到j
                         trans_prob_log = np.log(self.transmat_[i, j] + 1e-300)

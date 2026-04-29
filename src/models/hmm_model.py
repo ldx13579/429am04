@@ -138,17 +138,22 @@ class HMMModel:
             return
         
         # 计算每个状态的特征统计值
+        n_features = data.shape[1] if len(data.shape) > 1 else 1
         state_stats = []
         for state in range(self.n_states):
             state_mask = (self.result.states == state)
             if np.sum(state_mask) > 0:
                 state_data = data[state_mask]
-                # 计算收益率均值和波动率
-                return_mean = np.mean(state_data[:, 0]) if data.shape[1] > 0 else 0
-                volatility = np.std(state_data[:, 0]) if data.shape[1] > 0 else 0
-                
-                # 第二特征通常是波动率
-                vol_feature = np.mean(state_data[:, 1]) if data.shape[1] > 1 else volatility
+                if n_features == 1:
+                    # 单列数据：用该列自身的标准差作为波动率
+                    return_mean = np.mean(state_data)
+                    volatility = np.std(state_data)
+                    vol_feature = volatility
+                else:
+                    # 多列数据：第一列为收益率，第二列为波动率
+                    return_mean = np.mean(state_data[:, 0])
+                    volatility = np.std(state_data[:, 0])
+                    vol_feature = np.mean(state_data[:, 1]) if n_features > 1 else volatility
                 
                 state_stats.append({
                     'state': state,
@@ -200,6 +205,7 @@ class HMMModel:
         if self.result is None:
             return
         
+        n_features = data.shape[1] if len(data.shape) > 1 else 1
         statistics = {}
         for state in range(self.n_states):
             state_mask = (self.result.states == state)
@@ -208,14 +214,29 @@ class HMMModel:
             if state_count > 0:
                 state_data = data[state_mask]
                 
+                if n_features == 1:
+                    # 单列数据
+                    return_mean = np.mean(state_data)
+                    return_std = np.std(state_data)
+                    return_min = np.min(state_data)
+                    return_max = np.max(state_data)
+                    volatility_mean = return_std  # 用自身标准差作为波动率
+                else:
+                    # 多列数据
+                    return_mean = np.mean(state_data[:, 0])
+                    return_std = np.std(state_data[:, 0])
+                    return_min = np.min(state_data[:, 0])
+                    return_max = np.max(state_data[:, 0])
+                    volatility_mean = np.mean(state_data[:, 1]) if n_features > 1 else 0
+                
                 statistics[state] = {
                     'count': state_count,
                     'percentage': state_count / len(data) * 100,
-                    'return_mean': np.mean(state_data[:, 0]) if data.shape[1] > 0 else 0,
-                    'return_std': np.std(state_data[:, 0]) if data.shape[1] > 0 else 0,
-                    'return_min': np.min(state_data[:, 0]) if data.shape[1] > 0 else 0,
-                    'return_max': np.max(state_data[:, 0]) if data.shape[1] > 0 else 0,
-                    'volatility_mean': np.mean(state_data[:, 1]) if data.shape[1] > 1 else 0,
+                    'return_mean': return_mean,
+                    'return_std': return_std,
+                    'return_min': return_min,
+                    'return_max': return_max,
+                    'volatility_mean': volatility_mean,
                 }
         
         self.state_statistics = statistics
@@ -362,23 +383,45 @@ class HMMModel:
             states = self.result.states
         
         if state_weights is None:
-            # 默认权重
-            if self.n_states == 3:
-                # 3状态：平稳(0.3)、震荡(0)、暴跌(-0.8)
-                state_weights = {
-                    state: (
-                        0.3 if label == '平稳'
-                        else 0.0 if label == '震荡'
-                        else -0.8
-                    )
-                    for state, label in (self.result.state_labels or {}).items()
-                }
-                # 如果没有标签，使用默认
-                if not state_weights:
-                    state_weights = {0: 0.3, 1: 0.0, 2: -0.8}
-            else:
-                # 一般情况：按状态索引分配
+            # 按状态波动率动态分配权重
+            # 策略：低波动率 -> 看多（正权重），高波动率 -> 看空（负权重）
+            # 权重范围：从 0.3（最低波动率）线性递减到 -0.8（最高波动率）
+            
+            if self.state_statistics is None or len(self.state_statistics) == 0:
+                # 如果没有状态统计信息，使用默认中性权重
                 state_weights = {i: 0.0 for i in range(self.n_states)}
+            else:
+                # 按波动率排序状态
+                state_volatility = []
+                for state in range(self.n_states):
+                    if state in self.state_statistics:
+                        vol = self.state_statistics[state].get('volatility_mean', 0)
+                        state_volatility.append((state, vol))
+                
+                # 按波动率从低到高排序
+                state_volatility.sort(key=lambda x: x[1])
+                
+                # 动态分配权重
+                n = len(state_volatility)
+                state_weights = {}
+                
+                if n == 0:
+                    state_weights = {i: 0.0 for i in range(self.n_states)}
+                elif n == 1:
+                    # 只有一个状态，中性
+                    state_weights[state_volatility[0][0]] = 0.0
+                else:
+                    # 线性映射：低波动率 -> 0.3，高波动率 -> -0.8
+                    # 权重 = 0.3 - 1.1 * (idx / (n-1))
+                    for idx, (state, vol) in enumerate(state_volatility):
+                        # 线性插值
+                        weight = 0.3 - 1.1 * (idx / (n - 1))
+                        state_weights[state] = weight
+                
+                # 确保所有状态都有权重
+                for state in range(self.n_states):
+                    if state not in state_weights:
+                        state_weights[state] = 0.0
         
         # 生成信号
         signals = np.array([state_weights.get(s, 0.0) for s in states])
@@ -568,13 +611,17 @@ class HMMComparator:
         elif self.covariance_type == 'diag':
             cov_params = n_states * n_features
         elif self.covariance_type == 'full':
-            cov_params = n_states * n_features * (n_features + 1) / 2
+            # 全协方差：每个状态有 n_features*(n_features+1)//2 个参数（上三角矩阵）
+            # 使用整数除法，避免小数
+            cov_params = n_states * n_features * (n_features + 1) // 2
         elif self.covariance_type == 'tied':
-            cov_params = n_features * (n_features + 1) / 2
+            # 共享协方差：n_features*(n_features+1)//2 个参数
+            cov_params = n_features * (n_features + 1) // 2
         else:
             cov_params = 0
         
-        return int(start_params + trans_params + mean_params + cov_params)
+        # 所有参数都是整数，直接相加
+        return start_params + trans_params + mean_params + cov_params
     
     def get_best_model(self, criterion: str = 'BIC') -> Tuple[int, HMMModel]:
         """
