@@ -104,19 +104,26 @@ class DirichletProcessHMM:
         
         使用数据驱动的先验：
         - 均值先验：数据均值
-        - 协方差先验：数据协方差
+        - 协方差先验：逆Wishart分布（自由度=特征数+1）
+        
+        单样本时使用单位矩阵作为先验协方差
         """
         n_samples, n_features = data.shape
         
         # 计算数据统计量
         data_mean = np.mean(data, axis=0)
-        data_cov = np.cov(data.T) if n_samples > 1 else np.eye(n_features)
+        
+        # 单样本时使用单位矩阵作为协方差先验
+        if n_samples <= 1:
+            data_cov = np.eye(n_features)
+        else:
+            data_cov = np.cov(data.T)
         
         # 均值先验：正态分布
         self.prior_mean = data_mean.copy()
         
         # 协方差先验：逆Wishart分布
-        self.prior_df = n_features + 2  # 自由度
+        self.prior_df = n_features + 1  # 自由度 = 特征数 + 1
         self.prior_scale = data_cov * self.prior_df  # 尺度矩阵
     
     def _initialize_states(self, data: np.ndarray) -> np.ndarray:
@@ -197,7 +204,10 @@ class DirichletProcessHMM:
                 new_covars[state] = invwishart.rvs(df=nu_n, scale=posterior_scale)
                 
                 # 采样均值（正态）
-                cov_mean = new_covars[state] / (1 + kappa_n)
+                # 后验均值的协方差：cov_posterior = cov_prior / (1 + kappa_n)
+                # 使用矩阵乘法形式而非除法：cov * (1 / (1 + kappa_n))
+                kappa_factor = 1.0 / (1 + kappa_n)
+                cov_mean = new_covars[state] * kappa_factor
                 new_means[state] = multivariate_normal.rvs(
                     mean=posterior_mean,
                     cov=cov_mean
@@ -245,12 +255,16 @@ class DirichletProcessHMM:
         states: np.ndarray,
         means: np.ndarray,
         covars: np.ndarray,
-        transition_counts: np.ndarray
-    ) -> np.ndarray:
+        transition_counts: np.ndarray,
+        return_log_norm_factors: bool = False
+    ):
         """
         Gibbs采样：给定观测参数，采样状态序列
         
         使用前向滤波-后向采样（FFBS）算法
+        
+        参数:
+            return_log_norm_factors: 是否返回对数归一化因子（用于计算对数似然）
         """
         n_samples = len(data)
         n_states = self.max_states
@@ -284,10 +298,12 @@ class DirichletProcessHMM:
         
         # 前向滤波
         alpha = np.zeros((n_samples, n_states))
+        log_norm_factors = np.zeros(n_samples)  # 保存对数归一化因子
         
         # 初始化（使用均匀先验或基于数据的先验）
         alpha[0, :] = np.log(obs_likelihood[0, :] + 1e-300)
-        alpha[0, :] -= logsumexp(alpha[0, :])  # 归一化
+        log_norm_factors[0] = logsumexp(alpha[0, :])
+        alpha[0, :] -= log_norm_factors[0]  # 归一化
         
         for t in range(1, n_samples):
             for j in range(n_states):
@@ -299,8 +315,9 @@ class DirichletProcessHMM:
                 log_sum = logsumexp(alpha[t-1, :] + log_trans)
                 alpha[t, j] = log_sum + np.log(obs_likelihood[t, j] + 1e-300)
             
-            # 归一化避免数值下溢
-            alpha[t, :] -= logsumexp(alpha[t, :])
+            # 归一化避免数值下溢，并保存归一化因子
+            log_norm_factors[t] = logsumexp(alpha[t, :])
+            alpha[t, :] -= log_norm_factors[t]
         
         # 后向采样
         new_states = np.zeros(n_samples, dtype=int)
@@ -321,6 +338,8 @@ class DirichletProcessHMM:
             
             new_states[t] = np.random.choice(n_states, p=probs)
         
+        if return_log_norm_factors:
+            return new_states, log_norm_factors, trans_probs, obs_likelihood
         return new_states
     
     def _update_transition_counts(
@@ -486,11 +505,45 @@ class DirichletProcessHMM:
         transition_counts: np.ndarray
     ) -> float:
         """
-        计算对数似然值
+        计算完整对数似然值
+        
+        包含三部分：
+        1. 观测似然：P(o_t | s_t, θ)
+        2. 转移概率：P(s_t | s_{t-1}, θ)
+        3. 初始状态分布：P(s_1 | θ)
+        
+        完整似然：log P(o, s | θ) = log P(o | s, θ) + log P(s | θ)
         """
         n_samples = len(data)
+        n_states = self.max_states
+        
+        # 计算转移概率
+        trans_probs = self._compute_transition_probabilities(
+            transition_counts,
+            np.sum(transition_counts, axis=0)
+        )
+        
+        # 计算初始状态分布（使用状态使用频率或均匀分布）
+        state_counts = np.bincount(states, minlength=n_states)
+        initial_dist = state_counts / np.sum(state_counts)
+        # 防止零概率
+        initial_dist = np.clip(initial_dist, 1e-10, None)
+        initial_dist = initial_dist / initial_dist.sum()
+        
         log_likelihood = 0.0
         
+        # 1. 初始状态分布的对数似然
+        first_state = states[0]
+        log_likelihood += np.log(initial_dist[first_state])
+        
+        # 2. 转移概率的对数似然
+        for t in range(1, n_samples):
+            prev_state = states[t-1]
+            curr_state = states[t]
+            # P(s_t | s_{t-1})
+            log_likelihood += np.log(trans_probs[prev_state, curr_state] + 1e-300)
+        
+        # 3. 观测似然的对数似然
         for t in range(n_samples):
             state = states[t]
             try:
@@ -511,6 +564,77 @@ class DirichletProcessHMM:
                 log_likelihood += ll
         
         return log_likelihood
+    
+    def _compute_log_likelihood_forward(
+        self,
+        data: np.ndarray,
+        means: np.ndarray,
+        covars: np.ndarray,
+        transition_counts: np.ndarray
+    ) -> Tuple[float, np.ndarray]:
+        """
+        使用前向算法计算边缘对数似然（对所有状态序列积分）
+        
+        log P(o | θ) = Σ_t log(c_t)
+        其中 c_t 是前向滤波的归一化因子
+        
+        返回:
+            log_likelihood: 边缘对数似然
+            log_norm_factors: 各时间步的对数归一化因子
+        """
+        n_samples = len(data)
+        n_states = self.max_states
+        
+        # 计算转移概率
+        trans_probs = self._compute_transition_probabilities(
+            transition_counts,
+            np.sum(transition_counts, axis=0)
+        )
+        
+        # 计算观测似然
+        obs_likelihood = np.zeros((n_samples, n_states))
+        for state in range(n_states):
+            try:
+                obs_likelihood[:, state] = multivariate_normal.pdf(
+                    data,
+                    mean=means[state],
+                    cov=covars[state]
+                )
+            except:
+                cov_reg = covars[state] + np.eye(data.shape[1]) * 1e-6
+                obs_likelihood[:, state] = multivariate_normal.pdf(
+                    data,
+                    mean=means[state],
+                    cov=cov_reg
+                )
+        
+        obs_likelihood = np.clip(obs_likelihood, 1e-300, None)
+        
+        # 前向滤波（对数域）
+        alpha = np.zeros((n_samples, n_states))
+        log_norm_factors = np.zeros(n_samples)
+        
+        # 初始状态分布（均匀分布）
+        initial_dist = np.ones(n_states) / n_states
+        
+        # 初始化
+        alpha[0, :] = np.log(initial_dist) + np.log(obs_likelihood[0, :] + 1e-300)
+        log_norm_factors[0] = logsumexp(alpha[0, :])
+        alpha[0, :] -= log_norm_factors[0]
+        
+        for t in range(1, n_samples):
+            for j in range(n_states):
+                log_trans = np.log(trans_probs[:, j] + 1e-300)
+                log_sum = logsumexp(alpha[t-1, :] + log_trans)
+                alpha[t, j] = log_sum + np.log(obs_likelihood[t, j] + 1e-300)
+            
+            log_norm_factors[t] = logsumexp(alpha[t, :])
+            alpha[t, :] -= log_norm_factors[t]
+        
+        # 边缘对数似然 = 所有归一化因子的对数之和
+        log_likelihood = np.sum(log_norm_factors)
+        
+        return log_likelihood, log_norm_factors
     
     def _label_states(
         self,
